@@ -1,0 +1,4 @@
+/* 让编辑器 Element Plus 控件使用固定的强调色变量 --accent */
+:root {
+  --el-color-primary: var(--accent);
+}
