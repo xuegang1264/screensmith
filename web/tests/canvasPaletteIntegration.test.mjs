@@ -67,8 +67,59 @@ const ImageLibrary = sfc('src/components/editor/ImageLibrary.vue', {
   '../../utils/imageAssets.js': imageAssets,
   'element-plus': { ...elementPlus, ElMessage: { success() {} }, ElDialog: Vue.defineComponent({ props: ['modelValue'], setup: (props, { slots }) => () => Vue.h('dialog', { open: props.modelValue }, props.modelValue ? slots.default?.() : []) }) },
 })
+const chatHistoryStore = new Map()
+let chatIdCounter = 0
+const chatHistoryStub = {
+  createChatId: () => `f${String(++chatIdCounter).padStart(31, '0')}`,
+  async ensureChatConversation({ projectId, pageId }) {
+    const key = `${projectId}:${pageId}`
+    if (!chatHistoryStore.has(key)) chatHistoryStore.set(key, { conversation: { id: `chat-${key}` }, messages: [] })
+    const entry = chatHistoryStore.get(key)
+    return { conversation: { ...entry.conversation }, messages: entry.messages.map(message => ({ ...message })) }
+  },
+  async appendChatTurn(conversationId, payload) {
+    for (const entry of chatHistoryStore.values()) {
+      if (entry.conversation.id !== conversationId) continue
+      const saved = payload.messages.map((message, index) => ({
+        ...message,
+        id: `message-${entry.messages.length + index}`,
+        images: (message.images || []).map(image => ({ name: image.name, url: '/api/chat/images/test.png' })),
+      }))
+      entry.messages.push(...saved)
+      return { messages: saved }
+    }
+    return { messages: [] }
+  },
+  async clearChatConversation(conversationId, nextId) {
+    for (const [key, entry] of chatHistoryStore) {
+      if (entry.conversation.id !== conversationId) continue
+      entry.conversation = { id: nextId || `chat-${key}-cleared` }
+      entry.messages = []
+      return { conversation: { ...entry.conversation }, messages: [] }
+    }
+    return { conversation: { id: 'chat-cleared' }, messages: [] }
+  },
+  conversationUsage(messages) {
+    const usage = { calls: [] }
+    for (const message of messages || []) for (const call of message?.usage?.calls || []) {
+      if (!call) continue
+      chatUsage.recordTokenUsage(usage, { type: 'usage', model_call_id: call.id, model: call.model, input_tokens: call.input, output_tokens: call.output, total_tokens: call.total })
+    }
+    return usage
+  },
+  restoreUsage: () => ({ calls: [] }),
+  toUiMessage: message => ({ ...message, durationMs: message.duration_ms || 0 }),
+  buildTurnPayload: ({ turnId, user, assistant }) => ({ turn_id: turnId, messages: [
+    { role: 'user', content: user?.content || '', images: [] },
+    { role: 'assistant', content: assistant?.content || '', model: assistant?.model || '', status: assistant?.status || '',
+      task_id: assistant?.taskId || '', task_status: assistant?.taskStatus || '', duration_ms: assistant?.durationMs || 0, steps: assistant?.steps || [],
+      notices: assistant?.notices || [], usage: assistant?.usage || null },
+  ] }),
+}
 const AiChatDialog = sfc('src/components/editor/AiChatDialog.vue', {
   '../../stores/gridStore.js': { useGridStore }, '../../utils/agentTools.js': agentTools,
+  '../../stores/projectStore.js': { useProjectStore },
+  '../../utils/chatHistory.js': chatHistoryStub,
   '../../utils/chatImages.js': chatImages,
   '../../utils/chatUsage.js': chatUsage,
   '../../utils/chatConversation.js': chatConversation,
@@ -81,7 +132,10 @@ const AiChatDialog = sfc('src/components/editor/AiChatDialog.vue', {
 const Sidebar=sfc('src/components/editor/EditorSidebar.vue',{
 '@element-plus/icons-vue':Object.fromEntries(['Document','Plus','EditPen','Delete','Grid','Collection','Picture','Star','Close','SetUp'].map(n=>[n,icon])),
 '../../stores/projectStore':{useProjectStore},'./nameDialog':{promptName:async()=>null},'element-plus':elementPlus,
-'../widgets/catalog':catalog,'../../stores/gridStore':{useGridStore},'./layouts/catalog':layouts,'../../utils/previewViewport.js':previewViewport,'../../utils/componentDrag':drag,'./TemplateLibrary.vue':Vue.defineComponent({ render: () => Vue.h('div', '模板菜单') }),'./ImageLibrary.vue':ImageLibrary,'./AiChatDialog.vue':AiChatDialog})
+'../widgets/catalog':catalog,'../../stores/gridStore':{useGridStore},'./layouts/catalog':layouts,'../../utils/previewViewport.js':previewViewport,'../../utils/componentDrag':drag,
+'../../utils/chatHistory.js':{deleteChatConversationByPage:async()=>({conversation_id:'deleted-chat'})},
+'../../utils/agentTools.js':{deleteAgentConversation:async()=>{}},
+'./TemplateLibrary.vue':Vue.defineComponent({ render: () => Vue.h('div', '模板菜单') }),'./ImageLibrary.vue':ImageLibrary,'./AiChatDialog.vue':AiChatDialog})
 const SettingField = sfc('src/components/editor/WidgetSettingField.vue', {})
 const ChartOptionEditor = sfc('src/components/editor/ChartOptionEditor.vue', { '../../utils/chartOptions.js': chartOptions })
 const BackgroundSettings = sfc('src/components/editor/BackgroundSettings.vue', {
@@ -1758,13 +1812,11 @@ test('AI 对话框选择模型、累计用量、失败保留与清空形成完�
   const originalDocumentClass = globalThis.Document, originalShadowRoot = globalThis.ShadowRoot
   globalThis.Document = class {}
   globalThis.ShadowRoot = class {}
+  delete globalThis.__aiEditorChatModel
   let controller, token, requestBody
   let clearFails = true
   const startedConversations = []
   const requestHeaders = []
-  const originalStorage = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage')
-  const saved = new Map()
-  Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: { getItem: key => saved.get(key), setItem: (key, value) => saved.set(key, value), removeItem: key => saved.delete(key) } })
   const encode = event => new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`)
   globalThis.fetch = async (path, options = {}) => {
     if (path === '/api/agent/conversations/start') {
@@ -1803,6 +1855,9 @@ test('AI 对话框选择模型、累计用量、失败保留与清空形成完�
     await settle()
     assert.equal(requestBody.model_name, 'chosen-model')
     assert.equal(field('ai-chat-model').props.disabled, true)
+    const stopButton = walk(root).find(n => n.type === 'button' && n.text === '停止')
+    assert.ok(stopButton, '发送中应把发送按钮切换为停止')
+    assert.equal(stopButton.props.disabled, false)
     const usage = { type: 'usage', model_call_id: 'ui-call-1', model: 'chosen-model', input_tokens: 100, output_tokens: 20, total_tokens: 120 }
     controller.enqueue(encode(usage))
     controller.enqueue(encode(usage))
@@ -1812,6 +1867,8 @@ test('AI 对话框选择模型、累计用量、失败保留与清空形成完�
     await first
     await settle()
     assert.match(text(), /当前对话累计：120 Token/)
+    assert.match(text(), /本轮耗时/)
+    assert.ok(walk(root).some(n => n.type === 'button' && n.text === '发送'), '结束后恢复发送按钮')
     assert.match(text(), /本条回复：120 Token/)
     assert.match(text(), /chosen-model/)
     assert.equal(field('ai-chat-model').props.disabled, false)
@@ -1825,15 +1882,13 @@ test('AI 对话框选择模型、累计用量、失败保留与清空形成完�
     await settle()
     assert.match(text(), /当前对话累计：180 Token/)
     assert.match(text(), /后续模型失败/)
-    const conversationBeforeRefresh = [...saved.values()][0]
     app.unmount()
     app = renderer.createApp({ render: () => Vue.h(AiChatDialog, { modelValue: true }) })
     app.config.errorHandler = error => errors.push(error)
     app.mount(root)
     await settle()
     assert.match(text(), /当前对话累计：180 Token/)
-    assert.equal(JSON.parse(conversationBeforeRefresh).conversationId, JSON.parse([...saved.values()][0]).conversationId)
-    assert.equal(startedConversations.length, 1, '恢复了文字历史，不能重置日志')
+    assert.equal(startedConversations.length, 2, '重新挂载后为同一对话重新登记日志')
     field('ai-chat-input').props['onUpdate:modelValue']('刷新后继续')
     const third = send()
     await settle()
@@ -1841,6 +1896,7 @@ test('AI 对话框选择模型、累计用量、失败保留与清空形成完�
     assert.equal(requestBody.messages.at(-1).content, '刷新后继续')
     assert.equal(new Set(requestHeaders.map(headers => headers['X-Conversation-ID'])).size, 1)
     assert.equal(new Set(requestHeaders.map(headers => headers['X-Turn-ID'])).size, 3)
+    assert.equal(requestHeaders.at(-1)['X-Conversation-ID'], requestHeaders[0]['X-Conversation-ID'])
     controller.enqueue(encode({ type: 'result', data: { status: 'completed', context_token: token, reply: '继续回答' } }))
     controller.enqueue(encode({ type: 'done' }))
     controller.close()
@@ -1854,21 +1910,20 @@ test('AI 对话框选择模型、累计用量、失败保留与清空形成完�
     await walk(root).find(n => n.type === 'button' && n.text === '清空对话').props.onClick()
     await settle()
     assert.match(text(), /当前对话累计：尚无用量记录/)
-    assert.notEqual(JSON.parse([...saved.values()][0]).conversationId, JSON.parse(conversationBeforeRefresh).conversationId)
     assert.equal(field('ai-chat-model').props.value, 'chosen-model')
-    const emptyConversationId = JSON.parse([...saved.values()][0]).conversationId
     app.unmount()
     app = renderer.createApp({ render: () => Vue.h(AiChatDialog, { modelValue: true }) })
     app.config.errorHandler = error => errors.push(error)
     app.mount(root)
     await settle()
-    assert.equal(startedConversations.length, 2, '空白对话重新进入时重置旧日志')
-    assert.notEqual(startedConversations[1], emptyConversationId)
+    assert.equal(startedConversations.length, 3, '清空后重新挂载会登记新对话日志')
+    assert.notEqual(startedConversations.at(-1), startedConversations[0])
     field('ai-chat-model').props.onChange({ target: { value: 'glm-5.4' } })
     field('ai-chat-input').props['onUpdate:modelValue']('使用 GLM')
     const glmTurn = send()
     await settle()
     assert.equal(requestBody.model_name, 'glm-5.4')
+    assert.notEqual(requestHeaders.at(-1)['X-Conversation-ID'], requestHeaders[0]['X-Conversation-ID'])
     controller.enqueue(encode({ type: 'result', data: { status: 'completed', context_token: token, reply: 'GLM 回复' } }))
     controller.enqueue(encode({ type: 'done' }))
     controller.close()
@@ -1881,8 +1936,7 @@ test('AI 对话框选择模型、累计用量、失败保留与清空形成完�
   } finally {
     app.unmount()
     globalThis.fetch = originalFetch
-    if (originalStorage) Object.defineProperty(globalThis, 'sessionStorage', originalStorage)
-    else delete globalThis.sessionStorage
+    delete globalThis.__aiEditorChatModel
     if (originalDocumentClass === undefined) delete globalThis.Document
     else globalThis.Document = originalDocumentClass
     if (originalShadowRoot === undefined) delete globalThis.ShadowRoot

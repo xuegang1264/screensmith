@@ -121,11 +121,13 @@ func TestAvatarMigrationIsRepeatable(t *testing.T) {
 	m.ExpectExec("CREATE TABLE IF NOT EXISTS shared_image_assets").WillReturnResult(sqlmock.NewResult(0, 0))
 	m.ExpectExec("CREATE TABLE IF NOT EXISTS shared_image_options").WillReturnResult(sqlmock.NewResult(0, 0))
 	m.ExpectExec("INSERT IGNORE INTO shared_image_options").WillReturnResult(sqlmock.NewResult(0, 0))
-	for i := 0; i < 4; i++ {
+	for i := 0; i < 7; i++ {
 		m.ExpectExec("CREATE TABLE IF NOT EXISTS").WillReturnResult(sqlmock.NewResult(0, 0))
 	}
 	m.ExpectExec("ALTER TABLE auth_users ADD COLUMN avatar_url").WillReturnError(&mysql.MySQLError{Number: 1060})
 	m.ExpectExec("ALTER TABLE shared_image_assets ADD COLUMN bucket_name").WillReturnError(&mysql.MySQLError{Number: 1060})
+	m.ExpectExec("ALTER TABLE chat_messages ADD COLUMN seq").WillReturnError(&mysql.MySQLError{Number: 1060})
+	m.ExpectExec("ALTER TABLE chat_messages ADD COLUMN duration_ms").WillReturnError(&mysql.MySQLError{Number: 1060})
 	m.ExpectExec("UPDATE shared_image_assets SET bucket_name").WithArgs(a.Config.Bucket).WillReturnResult(sqlmock.NewResult(0, 0))
 	if a.Migrate(context.Background()) != nil {
 		t.Fatal("existing column breaks migration")

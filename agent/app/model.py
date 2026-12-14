@@ -155,13 +155,14 @@ class ChatModel:
         secrets = [self.settings.model_api_key.get_secret_value()]
         for message in messages:
             content = message.get('content')
-            if isinstance(content, str) and content:
+            # Short prompt fragments are not secrets; redacting them corrupts diagnostics.
+            if isinstance(content, str) and len(content) >= 12:
                 secrets.append(content)
             elif isinstance(content, list):
                 for part in content:
                     if not isinstance(part, dict):
                         continue
-                    if isinstance(part.get('text'), str) and part['text']:
+                    if isinstance(part.get('text'), str) and len(part['text']) >= 12:
                         secrets.append(part['text'])
                     if part.get('type') == 'image_url':
                         secrets.append(part.get('image_url', {}).get('url', ''))

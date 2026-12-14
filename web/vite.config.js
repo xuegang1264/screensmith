@@ -15,6 +15,7 @@ export default defineConfig({
       '/api/template-thumbnails': { target: 'http://127.0.0.1:8080', changeOrigin: true },
       '/api/collections': { target: 'http://127.0.0.1:8080', changeOrigin: true },
       '/api/resources': { target: 'http://127.0.0.1:8080', changeOrigin: true },
+      '/api/chat': { target: 'http://127.0.0.1:8080', changeOrigin: true },
       '/assets': { target: 'http://127.0.0.1:8080', changeOrigin: true },
     },
   },

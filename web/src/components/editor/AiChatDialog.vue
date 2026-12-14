@@ -1,20 +1,22 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useGridStore } from '../../stores/gridStore.js'
+import { useProjectStore } from '../../stores/projectStore.js'
 import { runAgentTurn, summarizeAgentExecution, fetchAgentModels, clearAgentConversation, startAgentConversation } from '../../utils/agentTools.js'
 import { MAX_CHAT_IMAGES, readChatImage } from '../../utils/chatImages.js'
-import { createConversationId, loadChatConversation, saveChatConversation, removeSavedChatConversation } from '../../utils/chatConversation.js'
+import { createConversationId } from '../../utils/chatConversation.js'
 import { createTokenUsage, recordTokenUsage, formatTokenUsage } from '../../utils/chatUsage.js'
 import { renderChatMarkdown } from '../../utils/chatMarkdown.js'
+import { appendChatTurn, buildTurnPayload, clearChatConversation, conversationUsage, createChatId, ensureChatConversation } from '../../utils/chatHistory.js'
 
 const props = defineProps({ modelValue: { type: Boolean, default: false } })
 const emit = defineEmits(['update:modelValue'])
 const grid = useGridStore()
+const projectStore = useProjectStore()
 const selectedComponents = computed(() => grid.selectedIds.map(id => grid.getModuleById(id)).filter(Boolean))
-const restoredConversation = loadChatConversation()
-const conversationId = ref(restoredConversation.conversationId)
-const messages = ref(restoredConversation.messages)
-const draft = ref(restoredConversation.draft)
+const conversationId = ref('')
+const messages = ref([])
+const draft = ref('')
 const images = ref([])
 const readingImages = ref(false)
 const fileRef = ref(null)
@@ -25,13 +27,29 @@ const error = ref('')
 const inputRef = ref(null)
 const historyRef = ref(null)
 const pendingQuestion = ref(null)
-const taskContext = ref(restoredConversation.taskContext || null)
+const taskContext = ref(null)
 let controller
 let modelsController
 const startController = new AbortController()
-let conversationReady = messages.value.length > 0
+let conversationReady = false
 let conversationStarting
-const selectedModel = ref(restoredConversation.selectedModel)
+const modelStorageKey = 'ai-editor-chat-model'
+function readStoredModel() {
+  try {
+    return globalThis.sessionStorage?.getItem(modelStorageKey) || globalThis.localStorage?.getItem(modelStorageKey) || globalThis.__aiEditorChatModel || ''
+  } catch {
+    return ''
+  }
+}
+function writeStoredModel(value) {
+  globalThis.__aiEditorChatModel = value
+  try { globalThis.sessionStorage?.setItem(modelStorageKey, value) } catch {}
+  try { globalThis.localStorage?.setItem(modelStorageKey, value) } catch {}
+}
+const selectedModel = ref(readStoredModel())
+watch(selectedModel, value => {
+  writeStoredModel(value)
+})
 const availableModels = ref([])
 const modelOptions = computed(() => [...new Set([
   ...availableModels.value.map(model => model.id), ...(selectedModel.value ? [selectedModel.value] : []),
@@ -39,31 +57,85 @@ const modelOptions = computed(() => [...new Set([
 const modelsLoading = ref(false)
 const modelsLoaded = ref(false)
 const modelsWarning = ref('')
-const tokenUsage = ref(restoredConversation.tokenUsage)
-const storageWarning = ref('')
-const restoredNotice = ref([restoredConversation.interrupted ? '刷新前的任务未自动续跑，请先检查画布再继续。' : '', restoredConversation.imagesOmitted
-  ? restoredConversation.taskContext ? '原图任务可在 Agent 暂存有效期内继续；服务重启或过期后需重新上传。' : '先前的图片未暂存，需要查看原图时请重新上传。' : ''].filter(Boolean).join(' '))
-let saveTimer
+const tokenUsage = ref(createTokenUsage())
+const lastTurnDuration = ref(0)
+const liveDuration = ref(0)
+const displayedDuration = computed(() => sending.value ? liveDuration.value : lastTurnDuration.value)
+const historyWarning = ref('')
+let historyController
+let pageRevision = 0
+let durationTimer
 let disposed = false
 
-function persistConversation() {
-  if (disposed) return
-  clearTimeout(saveTimer)
-  saveTimer = null
-  const saved = saveChatConversation({ conversationId: conversationId.value, messages: messages.value,
-    draft: draft.value, selectedModel: selectedModel.value, tokenUsage: tokenUsage.value,
-    taskContext: taskContext.value,
-    imagesOmitted: restoredConversation.imagesOmitted || !!images.value.length })
-  storageWarning.value = saved ? '' : '对话暂存失败，刷新后可能无法恢复；空白新对话会重置后端日志。'
+function applyConversation(data, projectId, pageId) {
+  conversationId.value = data.conversation.id
+  messages.value = data.messages
+  tokenUsage.value = conversationUsage(data.messages)
+  const lastTask = [...data.messages].reverse().find(message => message.role === 'assistant' && message.taskId)
+  taskContext.value = lastTask ? { id: lastTask.taskId, pageId, projectId } : null
+  const lastTimed = [...data.messages].reverse().find(message => message.role === 'assistant' && message.durationMs)
+  lastTurnDuration.value = lastTimed?.durationMs || 0
 }
 
-watch([conversationId, messages, draft, selectedModel, tokenUsage, taskContext], () => {
-  if (!disposed && !saveTimer) saveTimer = setTimeout(persistConversation, 200)
-}, { deep: true })
-globalThis.addEventListener?.('pagehide', persistConversation)
+function formatDuration(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return '—'
+  if (ms < 1000) return `${Math.round(ms)} 毫秒`
+  const seconds = ms / 1000
+  if (seconds < 60) return `${seconds < 10 ? seconds.toFixed(1) : Math.round(seconds)} 秒`
+  return `${Math.floor(seconds / 60)} 分 ${Math.round(seconds % 60)} 秒`
+}
+
+async function loadPageConversation() {
+  const revision = ++pageRevision
+  controller?.abort()
+  controller = undefined
+  historyController?.abort()
+  historyController = new AbortController()
+  sending.value = false
+  pendingQuestion.value = null
+  taskContext.value = null
+  messages.value = []
+  tokenUsage.value = createTokenUsage()
+  draft.value = ''
+  images.value = []
+  error.value = ''
+  historyWarning.value = ''
+  conversationId.value = ''
+  conversationReady = false
+  clearInterval(durationTimer)
+  durationTimer = undefined
+  liveDuration.value = 0
+  const projectId = projectStore.activeProjectId
+  const pageId = projectStore.activePage?.id
+  if (!projectId || !pageId) return
+  try {
+    const data = await ensureChatConversation({ projectId, pageId, title: projectStore.activePage.name, signal: historyController.signal })
+    if (revision !== pageRevision || conversationId.value) return
+    applyConversation(data, projectId, pageId)
+    ensureConversationStarted().catch(() => {})
+    await scrollToBottom()
+  } catch (cause) {
+    if (revision !== pageRevision || conversationId.value) return
+    historyWarning.value = cause.message || '对话加载失败'
+  }
+}
+
+watch([() => projectStore.activeProjectId, () => projectStore.activePage?.id], loadPageConversation, { immediate: true })
+
+async function ensureConversationLoaded() {
+  if (conversationId.value) return true
+  const projectId = projectStore.activeProjectId
+  const pageId = projectStore.activePage?.id
+  if (!projectId || !pageId) throw new Error('页面尚未就绪')
+  const data = await ensureChatConversation({ projectId, pageId, title: projectStore.activePage.name })
+  if (pageId !== projectStore.activePage?.id) return false
+  applyConversation(data, projectId, pageId)
+  return true
+}
 
 async function ensureConversationStarted() {
   if (conversationReady) return
+  if (!conversationId.value) throw new Error('对话尚未加载完成，请稍后重试')
   if (!conversationStarting) {
     conversationStarting = startAgentConversation(conversationId.value, startController.signal)
       .then(() => { conversationReady = true })
@@ -78,6 +150,7 @@ async function loadModels() {
   modelsLoading.value = true
   modelsWarning.value = ''
   try {
+    if (!(await ensureConversationLoaded()) || disposed) return
     await ensureConversationStarted()
     if (disposed) return
     const data = await fetchAgentModels(modelsController.signal, conversationId.value)
@@ -125,16 +198,24 @@ async function send() {
   const attachments = [...images.value]
   error.value = ''
   sending.value = true
+  const pageId = projectStore.activePage?.id
   try {
+    if (!(await ensureConversationLoaded())) { sending.value = false; return }
     await ensureConversationStarted()
-    if (disposed) { sending.value = false; return }
+    if (disposed || pageId !== projectStore.activePage?.id) { sending.value = false; return }
   } catch (cause) {
-    error.value = cause.message || '新对话日志初始化失败，请稍后重试'
+    error.value = cause.message || '对话初始化失败，请稍后重试'
     sending.value = false
     return
   }
+  const revision = pageRevision
+  const startedAt = performance.now()
+  liveDuration.value = 0
+  clearInterval(durationTimer)
+  durationTimer = setInterval(() => { liveDuration.value = Math.round(performance.now() - startedAt) }, 1000)
   const turnId = createConversationId()
-  messages.value.push({ role: 'user', content, images: attachments, turnId })
+  const userMessage = { role: 'user', content, images: attachments, turnId }
+  messages.value.push(userMessage)
   images.value = []
   draft.value = ''
   await scrollToBottom()
@@ -151,6 +232,7 @@ async function send() {
       taskContext: taskContext.value,
       onTaskState: task => {
         if (task.id) taskContext.value = { id: task.id, pageId: task.pageId, projectId: task.projectId }
+        if (task.id) assistant.value.taskId = task.id
         assistant.value.taskStatus = task.status
       },
       onClarification: question => { pendingQuestion.value = question; assistant.value.awaitingUser = true },
@@ -213,11 +295,37 @@ async function send() {
       : cause.name === 'AbortError' ? '请求已取消，可重新发送' : (cause.message || '连接失败，请检查智能体服务')
   } finally {
     controller = undefined
-    assistant.value.inProgress = false
-    sending.value = false
-    persistConversation()
-    await scrollToBottom()
-    if (props.modelValue) inputRef.value?.focus()
+    if (revision === pageRevision) {
+      clearInterval(durationTimer)
+      durationTimer = undefined
+      assistant.value.inProgress = false
+      sending.value = false
+      if (messages.value.includes(userMessage) && messages.value.includes(assistant.value)) {
+        const durationMs = Math.round(performance.now() - startedAt)
+        assistant.value.durationMs = durationMs
+        lastTurnDuration.value = durationMs
+        await persistTurn({ turnId, user: userMessage, assistant: assistant.value })
+      }
+      await scrollToBottom()
+      if (props.modelValue) inputRef.value?.focus()
+    }
+  }
+}
+
+async function persistTurn({ turnId, user, assistant }) {
+  if (!conversationId.value) return
+  try {
+    await appendChatTurn(conversationId.value, buildTurnPayload({
+      turnId,
+      user: { content: user.content, images: user.images || [] },
+      assistant: {
+        content: assistant.content, model: assistant.model, status: assistant.status,
+        steps: assistant.steps, notices: assistant.notices, usage: assistant.usage,
+        taskId: assistant.taskId || taskContext.value?.id || '', taskStatus: assistant.taskStatus || '',
+      },
+    }))
+  } catch (cause) {
+    historyWarning.value = `对话保存失败：${cause.message || '请检查 Go 后端'}`
   }
 }
 
@@ -231,8 +339,20 @@ function cancelQuestion() {
 async function clearHistory() {
   if (sending.value || clearing.value) return
   clearing.value = true
+  const oldId = conversationId.value
   try {
-    const result = await clearAgentConversation(conversationId.value, createConversationId())
+    if (!oldId) {
+      messages.value = []
+      tokenUsage.value = createTokenUsage()
+      taskContext.value = null
+      pendingQuestion.value = null
+      draft.value = ''
+      return
+    }
+    const nextId = createChatId()
+    await clearAgentConversation(oldId, nextId)
+    conversationReady = false
+    const result = await clearChatConversation(oldId, nextId)
     uploadRevision++
     readingImages.value = false
     images.value = []
@@ -241,15 +361,10 @@ async function clearHistory() {
     draft.value = ''
     tokenUsage.value = createTokenUsage()
     pendingQuestion.value = null
-    conversationId.value = result.conversation_id
-    conversationReady = true
-    restoredNotice.value = ''
-    restoredConversation.imagesOmitted = false
+    conversationId.value = result.conversation.id
     error.value = ''
-    removeSavedChatConversation()
-    persistConversation()
   } catch (cause) {
-    error.value = cause.message
+    error.value = cause.message || '清空对话失败'
   } finally {
     clearing.value = false
   }
@@ -264,9 +379,11 @@ watch(() => props.modelValue, async visible => {
   }
 }, { immediate: true })
 onBeforeUnmount(() => {
-  persistConversation()
   disposed = true
-  globalThis.removeEventListener?.('pagehide', persistConversation)
+  pageRevision++
+  historyController?.abort()
+  clearInterval(durationTimer)
+  durationTimer = undefined
   uploadRevision++; controller?.abort(); modelsController?.abort(); startController.abort()
 })
 </script>
@@ -303,9 +420,9 @@ onBeforeUnmount(() => {
         <span v-else class="chat-selection-type">选中组件后，可直接说“修改这个组件”。</span>
       </section>
       <div ref="historyRef" class="chat-history" role="log" aria-label="AI 对话记录" aria-live="polite" :aria-busy="sending">
-        <p v-if="!messages.length" class="chat-empty">你好，可以选中画布组件，让我修改背景、文字、内容配置或位置尺寸。</p>
+        <p v-if="!messages.length" class="chat-empty">当前页面还没有对话。可以选中画布组件，让我修改背景、文字、内容配置或位置尺寸。</p>
         <article v-for="(message, index) in messages" :key="index" class="chat-message" :class="message.role">
-          <span class="chat-role" :title="message.turnId ? `消息轮次 ID：${message.turnId}` : undefined">{{ message.role === 'user' ? '你' : `AI 助手 · ${message.model || '默认模型'}` }}</span>
+          <span class="chat-role" :title="message.turnId ? `消息轮次 ID：${message.turnId}` : undefined">{{ message.role === 'user' ? '你' : `AI 助手 · ${message.model || '默认模型'}${message.durationMs ? ` · ${formatDuration(message.durationMs)}` : ''}` }}</span>
           <template v-if="message.role === 'assistant'">
             <span v-if="message.usage" class="chat-token-detail">本条回复：{{ formatTokenUsage(message.usage) }}</span>
             <p v-if="message.status" class="chat-execution-status" role="status">{{ message.status }}</p>
@@ -320,7 +437,7 @@ onBeforeUnmount(() => {
           </template>
           <template v-else>
             <div v-if="message.images?.length" class="chat-images">
-              <img v-for="(image, imageIndex) in message.images" :key="imageIndex" :src="image.data_url" :alt="image.name" :title="image.name" />
+              <img v-for="(image, imageIndex) in message.images" :key="imageIndex" :src="image.url || image.data_url" :alt="image.name" :title="image.name" />
             </div>
             <p>{{ message.content }}</p>
           </template>
@@ -337,16 +454,16 @@ onBeforeUnmount(() => {
         </div>
         <span class="chat-hint">可选择建议填入输入框，也可自行回答，点击发送后继续。</span>
       </section>
-      <p v-if="restoredNotice || storageWarning" class="chat-hint" role="status">{{ restoredNotice || storageWarning }}</p>
+      <p v-if="historyWarning" class="chat-hint" role="status">{{ historyWarning }}</p>
       <p v-if="error" class="chat-error" role="alert">{{ error }}</p>
       <form @submit.prevent="send">
         <div class="chat-input-label">
           <label class="input-label" for="ai-chat-input">{{ pendingQuestion ? '回答 AI 的问题' : '发送消息' }}</label>
           <span class="chat-help">
             <button type="button" class="chat-help-button" aria-label="AI 对话使用说明" aria-describedby="ai-chat-help">?</button>
-            <span id="ai-chat-help" class="chat-help-tooltip" role="tooltip">可上传最多 3 张 PNG/JPEG/WebP 参考图，每张不超过 2MB；图片随发送交给模型分析。可新增组件或修改已有组件，有效项先应用，错误项跳过并尝试修复；每批修改可单独撤销。生成期间改变页面或选中状态会阻止本次执行；关闭面板或刷新可恢复文字对话与用量；空白新对话及清空对话会同步重置日志。</span>
+            <span id="ai-chat-help" class="chat-help-tooltip" role="tooltip">可上传最多 3 张 PNG/JPEG/WebP 参考图，每张不超过 2MB；图片随发送交给模型分析。可新增组件或修改已有组件，有效项先应用，错误项跳过并尝试修复；每批修改可单独撤销。生成期间改变页面或选中状态会阻止本次执行。对话按页面长期保存，切换页面会加载该页面的历史和图片；清空对话只影响当前页面。</span>
           </span>
-          <span class="chat-token-summary" aria-live="polite" :title="`${formatTokenUsage(tokenUsage)}；对话 ID：${conversationId}`">当前对话累计：{{ formatTokenUsage(tokenUsage) }}</span>
+          <span class="chat-token-summary" aria-live="polite" :title="`${displayedDuration ? `本轮耗时 ${formatDuration(displayedDuration)}` : '本轮尚未计时'}；${formatTokenUsage(tokenUsage)}；对话 ID：${conversationId}`">本轮耗时 {{ displayedDuration ? formatDuration(displayedDuration) : '—' }} · 当前对话累计：{{ formatTokenUsage(tokenUsage) }}</span>
         </div>
         <textarea id="ai-chat-input" ref="inputRef" v-model="draft" rows="3" maxlength="10000"
           placeholder="输入你的想法，Enter 发送，Shift + Enter 换行" :disabled="sending || clearing"
@@ -361,8 +478,9 @@ onBeforeUnmount(() => {
         <div class="chat-actions">
           <button type="button" :disabled="sending || clearing || readingImages || images.length >= MAX_CHAT_IMAGES" @click="fileRef?.click()">{{ readingImages ? '读取中…' : '上传图片' }}</button>
           <button type="button" :disabled="sending || clearing || !messages.length" @click="clearHistory">{{ clearing ? '清空中…' : '清空对话' }}</button>
-          <button v-if="sending" type="button" @click="controller?.abort()">停止</button>
-          <button type="submit" class="send-button" :disabled="sending || clearing || readingImages || (!draft.trim() && !images.length)">{{ sending ? '发送中…' : '发送' }}</button>
+          <button type="submit" class="send-button" :class="{ stop: sending }"
+            :disabled="clearing || readingImages || (!sending && !draft.trim() && !images.length)"
+            @click="sending ? controller?.abort() : undefined">{{ sending ? '停止' : '发送' }}</button>
         </div>
       </form>
     </div>
@@ -421,6 +539,7 @@ textarea:focus-visible, button:focus-visible { outline: 2px solid var(--accent);
 .chat-actions button { font-size: 12px; padding: 7px 14px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--text); cursor: pointer; }
 .chat-actions button:disabled { opacity: .5; cursor: not-allowed; }
 .chat-actions .send-button { background: var(--accent); color: white; border-color: var(--accent); }
+.chat-actions .send-button.stop { background: #c0392b; border-color: #c0392b; }
 .chat-file-input { display: none; }
 .chat-images { display: flex; flex-wrap: wrap; gap: 8px; max-width: 100%; margin-top: 8px; }
 .chat-images img { display: block; width: 100px; height: 72px; object-fit: contain; background: var(--bg); border: 1px solid var(--border); border-radius: 5px; }

@@ -5,12 +5,12 @@ from uuid import uuid4
 
 import httpx
 from pydantic import Field, model_validator
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 
 from .editor_tools import EditorService, EditRequest, EditResponse, ResumeRequest, ClarificationAnswer, SessionError
-from .observability import RequestLoggingMiddleware, configure_logging, error_fields, log_event, mark_outcome, start_conversation_log, trace_context, conversation_generation
+from .observability import RequestLoggingMiddleware, configure_logging, delete_conversation_log, error_fields, log_event, mark_outcome, start_conversation_log, trace_context, conversation_generation
 from .config import Settings
 from .asset_tools import AssetTools
 from .graph import PlanRejected, build_chat_graph, build_graph
@@ -36,9 +36,14 @@ class ClearConversationRequest(StartConversationRequest):
 def create_app(settings: Settings | None = None, model=None) -> FastAPI:
     settings = settings or Settings()
 
+    def require_model():
+        if model is None and not settings.model_configured:
+            raise HTTPException(503, "尚未配置模型服务，请设置 MODEL_BASE_URL、MODEL_NAME、MODEL_API_KEY")
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         close_logging = configure_logging(settings)
+        cleanup_task = None
         try:
             async with httpx.AsyncClient() as client:
                 chat_model = model or ChatModel(settings, client)
@@ -46,8 +51,13 @@ def create_app(settings: Settings | None = None, model=None) -> FastAPI:
                 app.state.graph = build_graph(chat_model, settings.max_repairs)
                 app.state.chat_graph = build_chat_graph(chat_model)
                 app.state.editor = EditorService(chat_model, AssetTools(client, settings.asset_service_base_url))
+                cleanup_task = asyncio.create_task(app.state.editor.cleanup_loop())
                 yield
         finally:
+            if cleanup_task:
+                cleanup_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await cleanup_task
             close_logging()
 
     app = FastAPI(title="画布智能体 API", version="0.1.0", lifespan=lifespan)
@@ -84,14 +94,19 @@ def create_app(settings: Settings | None = None, model=None) -> FastAPI:
     @app.post('/api/agent/conversations/clear')
     async def clear_conversation(payload: ClearConversationRequest, request: Request):
         request.app.state.editor.discard_conversation(payload.conversation_id)
+        delete_conversation_log(payload.conversation_id)
         reset = activate_conversation(payload.next_conversation_id)
         log_event('agent.conversation.cleared', previous_conversation_id=payload.conversation_id, log_reset=reset)
         return {'conversation_id': payload.next_conversation_id}
 
+    @app.post('/api/agent/conversations/delete')
+    async def delete_conversation(payload: StartConversationRequest, request: Request):
+        request.app.state.editor.discard_conversation(payload.conversation_id)
+        delete_conversation_log(payload.conversation_id)
+        return {'conversation_id': payload.conversation_id}
+
     @app.post("/api/agent/generate", response_model=GenerateResponse)
-    async def generate(payload: GenerateRequest, request: Request):
-        if model is None and not settings.model_configured:
-            raise HTTPException(503, "尚未配置模型服务，请设置 MODEL_BASE_URL、MODEL_NAME、MODEL_API_KEY")
+    async def generate(payload: GenerateRequest, request: Request, _=Depends(require_model)):
         try:
             state = await request.app.state.graph.ainvoke(
                 {"request": payload}, config={"recursion_limit": 32},
@@ -106,9 +121,7 @@ def create_app(settings: Settings | None = None, model=None) -> FastAPI:
         )
 
     @app.post("/api/agent/chat", response_model=ChatResponse)
-    async def chat(payload: ChatRequest, request: Request):
-        if model is None and not settings.model_configured:
-            raise HTTPException(503, "尚未配置模型服务，请检查 agent/.env")
+    async def chat(payload: ChatRequest, request: Request, _=Depends(require_model)):
         try:
             state = await request.app.state.chat_graph.ainvoke({
                 "messages": [message.model_dump() for message in payload.messages],
@@ -118,9 +131,7 @@ def create_app(settings: Settings | None = None, model=None) -> FastAPI:
         return ChatResponse(request_id=str(uuid4()), reply=state["reply"])
 
     @app.post("/api/agent/edit", response_model=EditResponse)
-    async def edit(payload: EditRequest, request: Request):
-        if model is None and not settings.model_configured:
-            raise HTTPException(503, "尚未配置模型服务，请检查 agent/.env")
+    async def edit(payload: EditRequest, request: Request, _=Depends(require_model)):
         try:
             return await request.app.state.editor.start(payload)
         except SessionError as exc:
@@ -189,9 +200,7 @@ def create_app(settings: Settings | None = None, model=None) -> FastAPI:
                                  headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
     @app.post("/api/agent/edit/stream")
-    async def edit_stream(payload: EditRequest, request: Request):
-        if model is None and not settings.model_configured:
-            raise HTTPException(503, "尚未配置模型服务，请检查 agent/.env")
+    async def edit_stream(payload: EditRequest, request: Request, _=Depends(require_model)):
         return stream_response(lambda: request.app.state.editor.start(payload))
 
     @app.post("/api/agent/edit/{session_id}/resume/stream")

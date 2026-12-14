@@ -1,13 +1,13 @@
 import json
 from typing import Protocol, TypedDict
 
-from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError as SchemaValidationError
 from langgraph.graph import END, START, StateGraph
 from pydantic import ValidationError
 
 from .observability import observed_node
 from .schemas import GenerateRequest, PagePlan
+from .schema_validation import validator_for
 
 
 class Generator(Protocol):
@@ -52,7 +52,7 @@ def build_graph(model: Generator, max_repairs: int):
             if any(op.component_type not in allowed for op in plan.operations):
                 raise ValueError("使用了组件清单之外的类型")
             for op in plan.operations:
-                Draft202012Validator(allowed[op.component_type].settings_schema).validate(op.settings)
+                validator_for(allowed[op.component_type].settings_schema).validate(op.settings)
             return {"plan": plan, "errors": ""}
         except (ValidationError, SchemaValidationError, ValueError) as exc:
             error = str(exc)[:4000]

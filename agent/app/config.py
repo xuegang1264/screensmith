@@ -25,9 +25,11 @@ class ModelRoute(BaseModel):
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+    # Resolve from the package location so `uvicorn app.main:app` works from any cwd.
+    model_config = SettingsConfigDict(env_file=Path(__file__).resolve().parents[1] / ".env", extra="ignore")
 
     agent_log_file: str = str(Path(__file__).resolve().parents[1] / 'logs' / 'agent.jsonl')
+    agent_log_dir: str = ''
     agent_log_max_bytes: int = Field(default=5 * 1024 * 1024, ge=1024)
     agent_log_backups: int = Field(default=5, ge=1, le=50)
 

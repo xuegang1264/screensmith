@@ -310,6 +310,57 @@ def test_start_fresh_conversation_cleans_all_logs_and_retry_preserves_current_re
         assert path.read_text() == before_old_request
 
 
+def test_each_conversation_writes_its_own_log_file(tmp_path):
+    from uuid import uuid4
+    first, second = str(uuid4()), str(uuid4())
+    path = tmp_path / 'agent.jsonl'
+    with TestClient(create_app(Settings(_env_file=None, agent_log_file=str(path)), EditorModel())) as client:
+        client.post('/api/agent/conversations/start', json={'conversation_id': first})
+        client.post('/api/agent/conversations/start', json={'conversation_id': second})
+        client.post('/api/agent/edit', json=PAYLOAD, headers={'X-Conversation-ID': first})
+        client.post('/api/agent/edit', json=PAYLOAD, headers={'X-Conversation-ID': second})
+        first_file = tmp_path / 'conversations' / f'{first}.jsonl'
+        second_file = tmp_path / 'conversations' / f'{second}.jsonl'
+        assert first_file.exists() and second_file.exists()
+        assert {row['conversation_id'] for row in records(first_file)} == {first}
+        assert {row['conversation_id'] for row in records(second_file)} == {second}
+
+
+def test_delete_conversation_removes_log_file_and_pending_tasks(tmp_path):
+    from uuid import uuid4
+    conversation = str(uuid4())
+    path = tmp_path / 'agent.jsonl'
+    with TestClient(create_app(Settings(_env_file=None, agent_log_file=str(path)), EditorModel())) as client:
+        client.post('/api/agent/conversations/start', json={'conversation_id': conversation})
+        pending = client.post('/api/agent/edit', json=PAYLOAD, headers={'X-Conversation-ID': conversation}).json()
+        log_file = tmp_path / 'conversations' / f'{conversation}.jsonl'
+        assert log_file.exists()
+        response = client.post('/api/agent/conversations/delete', json={'conversation_id': conversation})
+        assert response.status_code == 200, response.text
+        assert response.json()['conversation_id'] == conversation
+        assert not log_file.exists()
+        stale = client.post(f"/api/agent/edit/{pending['session_id']}/resume", json={'batch_id': pending['batch_id'],
+            'results': [{'tool_call_id': 'write-1', 'ok': True, 'message': '成功', 'changed_ids': ['title-1']}]})
+        assert stale.status_code == 404
+
+
+def test_clear_removes_old_conversation_log_and_starts_new_one(tmp_path):
+    from uuid import uuid4
+    conversation, next_conversation = str(uuid4()), str(uuid4())
+    path = tmp_path / 'agent.jsonl'
+    with TestClient(create_app(Settings(_env_file=None, agent_log_file=str(path)), EditorModel())) as client:
+        client.post('/api/agent/conversations/start', json={'conversation_id': conversation})
+        client.post('/api/agent/edit', json=PAYLOAD, headers={'X-Conversation-ID': conversation})
+        old_file = tmp_path / 'conversations' / f'{conversation}.jsonl'
+        assert old_file.exists()
+        response = client.post('/api/agent/conversations/clear', json={'conversation_id': conversation, 'next_conversation_id': next_conversation})
+        assert response.status_code == 200, response.text
+        assert not old_file.exists()
+        new_file = tmp_path / 'conversations' / f'{next_conversation}.jsonl'
+        assert new_file.exists()
+        assert {row['conversation_id'] for row in records(new_file)} == {next_conversation}
+
+
 def test_new_log_filters_inflight_records_from_previous_conversation(tmp_path):
     from app.observability import start_conversation_log
     path = tmp_path / 'agent.jsonl'

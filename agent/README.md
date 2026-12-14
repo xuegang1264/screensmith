@@ -81,9 +81,15 @@ curl http://127.0.0.1:8000/api/agent/generate \
 - `app/schemas.py`：请求、页面方案和响应协议。
 - `app/model.py`：异步模型服务适配器。
 - `app/graph.py`：`prepare → generate → validate`，失败进入 `repair → generate`，超限返回错误。
+- `app/editor_protocol.py`：编辑请求、工具调用、执行回执等协议模型与请求体边界。
+- `app/editor_catalog.py`：工具目录、写操作校验和删除成员解析。
+- `app/editor_graph.py`：编辑任务的 LangGraph 节点与路由。
+- `app/editor_service.py`：单进程会话/参考任务生命周期与后台过期回收。
+- `app/editor_tools.py`：兼容门面，保留既有导入路径。
+- `app/schema_validation.py`：按 schema 缓存的 JSON Schema 校验器。
 - `tests/`：使用替身模型验证接口、修正上限与方案约束，无须密钥。
 
-缺少模型配置返回 503，模型调用失败返回 502，请求或生成方案无效返回 422。服务使用短期内存检查点支持工具执行中断/恢复，无持久化会话、面向前端的流式输出和鉴权；默认仅监听本机。公开部署前应补充鉴权、限流与请求体大小限制。CORS 默认只允许本地 Vite 地址，可通过 `CORS_ORIGINS` JSON 数组调整。
+缺少模型配置返回 503，模型调用失败返回 502，请求或生成方案无效返回 422。服务使用短期内存检查点支持工具执行中断/恢复，提供 SSE 流式输出，但无持久化会话和鉴权；默认仅监听本机。公开部署前应补充鉴权与限流。CORS 默认只允许本地 Vite 地址，可通过 `CORS_ORIGINS` JSON 数组调整。
 
 
 ## 前端对话入口
@@ -278,7 +284,7 @@ Web 能力中的 `backgroundGradient` 适用于所有组件，支持受校验的
 
 ## 调用日志与耗时排查
 
-重启 Agent 后，日志同时输出到终端和 `agent/logs/agent.jsonl`（默认路径按代码位置确定，不受启动目录影响）。每行是一条 JSON，时间为 UTC。同一对话的新消息 `/edit`、澄清回答 `/answer`、自动回传 `/resume`，以及 `/chat`、`/generate` 都追加日志。前端没有历史消息时调用 `/api/agent/conversations/start` 开始新对话，清空当前文件和所有滚动分片，包括不带对话 ID 的旧版记录；点击“清空对话”调用 `/api/agent/conversations/clear` 也会重置日志。相同对话重复 start 保留已产生的日志。单个文件达到 5MB 后按原有策略滚动，最多保留 5 份分片；已加入 Git 忽略。`AGENT_LOG_FILE` 可指定其他路径，设为空字符串可只输出终端；`AGENT_LOG_MAX_BYTES`、`AGENT_LOG_BACKUPS` 调整滚动策略。测试时可设置 `AGENT_LOG_FILE=/tmp/agent-tests.jsonl`，避免混入运行日志。
+重启 Agent 后，日志同时输出到终端、聚合文件 `agent/logs/agent.jsonl`，以及按对话拆分的 `agent/logs/conversations/{conversation_id}.jsonl`（默认路径按代码位置确定，不受启动目录影响）。每行是一条 JSON，时间为 UTC。同一对话的新消息 `/edit`、澄清回答 `/answer`、自动回传 `/resume`，以及 `/chat`、`/generate` 都追加到该对话的独立文件；聚合文件保留最近一次 start 的记录。前端调用 `/api/agent/conversations/start` 时创建对应对话的独立文件，重复 start 不清空；点击“清空对话”调用 `/api/agent/conversations/clear` 会删除旧对话文件并为新 ID 创建新文件；删除页面时调用 `/api/agent/conversations/delete` 删除该对话文件并丢弃等待任务。单个文件达到 5MB 后按原有策略滚动，最多保留 5 份分片；已加入 Git 忽略。`AGENT_LOG_FILE` 指定聚合文件路径，`AGENT_LOG_DIR` 可指定独立日志目录（默认取聚合文件所在目录下的 `conversations`）；`AGENT_LOG_FILE` 设为空字符串可只输出终端；`AGENT_LOG_MAX_BYTES`、`AGENT_LOG_BACKUPS` 调整滚动策略。测试时可设置 `AGENT_LOG_FILE=/tmp/agent-tests.jsonl`，避免混入运行日志。
 
 在仓库根目录查看：
 
@@ -367,8 +373,8 @@ SSE 新增 `usage` 事件，包含 `model_call_id`、`model`、`input_tokens`、
 
 ### 连续对话与日志同步
 
-前端按标签页保存对话 ID、文字历史、草稿、模型和 Token 统计。恢复了历史消息时继续追加日志；如果对话框为空，则使用新 ID，先调用 `POST /api/agent/conversations/start`，接受 `{conversation_id}`，重置日志后才加载模型目录、发送消息。初始化失败时保留草稿并允许重试。同一对话 ID 重复 start 不重置，面板开关也不会重复初始化。后端重启本身不清空日志。
+前端按页面保存对话 ID、文字历史、模型和 Token 统计，服务端用 MySQL 和 MinIO 持久化。新页面首次打开时调用 `POST /api/agent/conversations/start`，接受 `{conversation_id}`，为该对话创建独立日志文件；初始化失败时保留草稿并允许重试。同一对话 ID 重复 start 不重置，面板开关也不会重复初始化。后端重启本身不清空日志。
 
-`POST /api/agent/conversations/clear` 接受 `{conversation_id, next_conversation_id}`，前后 ID 必须不同；服务端丢弃原对话的等待任务，并为新 ID 重置整个日志文件及分片。返回新的对话 ID 后，前端才清空历史和统计；失败时前端保留原状态。`agent.conversation.started` / `agent.conversation.cleared` 关联到新对话，`log_reset` 标识是否重置。文件只保留最近开始的新对话；切换多个标签页不会保留多份独立的文件日志。
+`POST /api/agent/conversations/clear` 接受 `{conversation_id, next_conversation_id}`，前后 ID 必须不同；服务端丢弃原对话的等待任务，删除原对话的独立日志文件，并为新 ID 创建新文件。返回新的对话 ID 后，前端才清空历史和统计；失败时前端保留原状态。`agent.conversation.started` / `agent.conversation.cleared` 关联到新对话，`log_reset` 标识是否重置。删除页面时前端调用 `POST /api/agent/conversations/delete`，服务端删除该对话的独立日志文件并丢弃等待任务；数据库消息和 MinIO 图片由 Go 服务同步删除。
 
-当前为单进程内存检查点，刷新前未完成的任务不自动续跑；文字历史仍可供新一轮回答使用。附件 Base64 不写入标签页暂存，刷新后需要原图时重新上传。日志仍不保存对话正文；通过 `conversation_id` → `turn_id` → `session_id`/`request_id` → `model_call_id` 关联界面、执行批次与用量。原有滚动大小与分片保留上限仍生效，可通过日志配置调整。
+当前为单进程内存检查点，刷新前未完成的任务不自动续跑；文字历史仍可供新一轮回答使用。图片已随对话持久化到 MinIO，刷新后可恢复显示。日志仍不保存对话正文；通过 `conversation_id` → `turn_id` → `session_id`/`request_id` → `model_call_id` 关联界面、执行批次与用量。原有滚动大小与分片保留上限仍生效，可通过日志配置调整。

@@ -3,6 +3,7 @@ import asyncio
 import json
 import logging
 import re
+import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -36,8 +37,11 @@ class RequestTrace:
 
 class JsonFormatter(logging.Formatter):
     def format(self, record):
+        payload = getattr(record, 'payload', None)
+        if payload is None:
+            payload = {'message': record.getMessage()}
         return json.dumps({'timestamp': datetime.fromtimestamp(record.created, timezone.utc).isoformat(),
-                           'level': record.levelname, **record.payload}, ensure_ascii=False)
+                           'level': record.levelname, **payload}, ensure_ascii=False)
 
 
 class ConversationFileHandler(RotatingFileHandler):
@@ -55,6 +59,68 @@ class ConversationFileHandler(RotatingFileHandler):
             super().emit(record)
 
 
+class ConversationDirectoryHandler(logging.Handler):
+    """每个 conversation_id 独立一个滚动文件，页面之间互不覆盖。"""
+    def __init__(self, directory, max_bytes, backup_count, encoding='utf-8'):
+        super().__init__()
+        self.directory = Path(directory)
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self.max_bytes = max_bytes
+        self.backup_count = backup_count
+        self.encoding = encoding
+        self._handlers = {}
+        self._active = set()
+        self._lock = threading.RLock()
+
+    def _handler(self, conversation_id):
+        with self._lock:
+            handler = self._handlers.get(conversation_id)
+            if handler is None:
+                path = self.directory / f'{conversation_id}.jsonl'
+                handler = RotatingFileHandler(path, maxBytes=self.max_bytes,
+                                              backupCount=self.backup_count, encoding=self.encoding)
+                handler.setFormatter(JsonFormatter())
+                self._handlers[conversation_id] = handler
+            return handler
+
+    def ensure(self, conversation_id):
+        if not conversation_id:
+            return
+        with self._lock:
+            self._active.add(conversation_id)
+            (self.directory / f'{conversation_id}.jsonl').touch()
+            self._handler(conversation_id)
+
+    def remove(self, conversation_id):
+        with self._lock:
+            self._active.discard(conversation_id)
+            handler = self._handlers.pop(conversation_id, None)
+            if handler is not None:
+                handler.close()
+            for index in range(self.backup_count + 1):
+                suffix = '' if index == 0 else f'.{index}'
+                (self.directory / f'{conversation_id}.jsonl{suffix}').unlink(missing_ok=True)
+
+    def emit(self, record):
+        conversation_id = getattr(record, 'conversation_id', '')
+        if not conversation_id:
+            return
+        generation = getattr(record, 'conversation_generation', None)
+        with self._lock:
+            if conversation_id not in self._active:
+                return
+            if generation is not None and generation != _conversation_generations.get(conversation_id, 0):
+                return
+            self._handler(conversation_id).handle(record)
+
+    def close(self):
+        with self._lock:
+            for handler in self._handlers.values():
+                handler.close()
+            self._handlers.clear()
+        super().close()
+
+
 def conversation_generation(conversation_id: str) -> int:
     return _conversation_generations.get(conversation_id, 0)
 
@@ -63,11 +129,24 @@ def start_conversation_log(conversation_id: str):
     """An empty Web conversation owns a fresh file; retries must not erase its records."""
     handlers = [handler for handler in logger.handlers if isinstance(handler, ConversationFileHandler)]
     if handlers and all(handler.active_conversation_id == conversation_id for handler in handlers):
+        _ensure_conversation_log(conversation_id)
         return _file_generation, False
     generation = reset_user_log()
     for handler in handlers:
         handler.active_conversation_id = conversation_id
+    _ensure_conversation_log(conversation_id)
     return generation, True
+
+
+def _ensure_conversation_log(conversation_id: str):
+    for handler in logger.handlers:
+        if isinstance(handler, ConversationDirectoryHandler):
+            handler.ensure(conversation_id)
+
+
+def delete_conversation_log(conversation_id: str):
+    """删除页面时同时删除该对话的独立日志文件和聚合日志中的对应行。"""
+    return reset_user_log(conversation_id)
 
 
 def reset_user_log(conversation_id: str | None = None):
@@ -77,6 +156,10 @@ def reset_user_log(conversation_id: str | None = None):
     else:
         _conversation_generations[conversation_id] = _conversation_generations.get(conversation_id, 0) + 1
     for handler in logger.handlers:
+        if isinstance(handler, ConversationDirectoryHandler):
+            if conversation_id is not None:
+                handler.remove(conversation_id)
+            continue
         if not isinstance(handler, ConversationFileHandler):
             continue
         handler.acquire()
@@ -122,6 +205,10 @@ def configure_logging(settings):
         path.parent.mkdir(parents=True, exist_ok=True)
         handlers.append(ConversationFileHandler(path, maxBytes=settings.agent_log_max_bytes,
                                            backupCount=settings.agent_log_backups, encoding='utf-8'))
+    log_dir = settings.agent_log_dir or (str(Path(settings.agent_log_file).parent / 'conversations') if settings.agent_log_file else '')
+    if log_dir:
+        handlers.append(ConversationDirectoryHandler(log_dir, max_bytes=settings.agent_log_max_bytes,
+                                                     backup_count=settings.agent_log_backups, encoding='utf-8'))
     previous_level = logger.level
     previous_propagate = logger.propagate
     logger.propagate = False
@@ -238,7 +325,7 @@ class RequestLoggingMiddleware:
         status, response_bytes = None, 0
         path = re.sub(r'(/api/agent/edit/)[^/]+(?=/(?:resume|answer)(?:/|$))', r'\1{session_id}', scope['path'])
         # Do not log arbitrary unmatched URLs or query strings.
-        route = path if re.fullmatch(r'/api/agent/(?:conversations/(?:start|clear)|models|chat|generate|edit(?:/\{session_id\}/(?:resume|answer))?)(?:/stream)?', path) else '/api/agent/unknown'
+        route = path if re.fullmatch(r'/api/agent/(?:conversations/(?:start|clear|delete)|models|chat|generate|edit(?:/\{session_id\}/(?:resume|answer))?)(?:/stream)?', path) else '/api/agent/unknown'
         headers = dict(scope.get('headers', []))
 
         def client_id(name):

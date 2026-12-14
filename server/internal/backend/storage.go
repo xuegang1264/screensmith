@@ -82,6 +82,9 @@ func (a *App) Migrate(ctx context.Context) error {
 		`CREATE TABLE IF NOT EXISTS auth_sessions (token_hash CHAR(64) PRIMARY KEY, user_id BIGINT UNSIGNED NOT NULL, expires_at DATETIME(6) NOT NULL, INDEX(expires_at), FOREIGN KEY(user_id) REFERENCES auth_users(id) ON DELETE CASCADE) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 		`CREATE TABLE IF NOT EXISTS image_assets (id CHAR(32) PRIMARY KEY, user_id BIGINT UNSIGNED NOT NULL, object_key VARCHAR(255) NOT NULL UNIQUE, name VARCHAR(255) NOT NULL, description TEXT NOT NULL, content_type VARCHAR(64) NOT NULL, size_bytes BIGINT NOT NULL, created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6), INDEX(user_id,created_at), FOREIGN KEY(user_id) REFERENCES auth_users(id) ON DELETE CASCADE) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 		templatesDDL,
+		chatConversationsDDL,
+		chatMessagesDDL,
+		chatMessageImagesDDL,
 	} {
 		if _, err := a.DB.ExecContext(ctx, q); err != nil {
 			return fmt.Errorf("建表失败：%w", err)
@@ -98,6 +101,18 @@ func (a *App) Migrate(ctx context.Context) error {
 		var duplicate *mysql.MySQLError
 		if !errors.As(err, &duplicate) || duplicate.Number != 1060 {
 			return fmt.Errorf("素材桶字段迁移失败：%w", err)
+		}
+	}
+	if _, err := a.DB.ExecContext(ctx, "ALTER TABLE chat_messages ADD COLUMN seq BIGINT UNSIGNED NOT NULL AUTO_INCREMENT UNIQUE"); err != nil {
+		var duplicate *mysql.MySQLError
+		if !errors.As(err, &duplicate) || duplicate.Number != 1060 {
+			return fmt.Errorf("对话消息顺序字段迁移失败：%w", err)
+		}
+	}
+	if _, err := a.DB.ExecContext(ctx, "ALTER TABLE chat_messages ADD COLUMN duration_ms BIGINT NOT NULL DEFAULT 0"); err != nil {
+		var duplicate *mysql.MySQLError
+		if !errors.As(err, &duplicate) || duplicate.Number != 1060 {
+			return fmt.Errorf("对话耗时字段迁移失败：%w", err)
 		}
 	}
 	if _, err := a.DB.ExecContext(ctx, "UPDATE shared_image_assets SET bucket_name=? WHERE bucket_name=''", a.Config.Bucket); err != nil {

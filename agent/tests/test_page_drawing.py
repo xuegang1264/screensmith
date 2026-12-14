@@ -250,9 +250,9 @@ def test_planner_invalid_output_fails_without_any_write():
 
 
 def test_long_active_plan_refreshes_idle_ttl_but_idle_sessions_still_expire(monkeypatch):
-    import app.editor_tools as editor_tools
+    import app.editor_service as editor_service
     clock = [0]
-    monkeypatch.setattr(editor_tools, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(editor_service, 'monotonic', lambda: clock[0])
 
     def slow_step(messages):
         clock[0] = 700

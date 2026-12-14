@@ -10,6 +10,8 @@ import { screenLayouts, getLayoutPreview } from './layouts/catalog'
 import { COMPONENT_DRAG_TYPE } from '../../utils/componentDrag'
 import TemplateLibrary from './TemplateLibrary.vue'
 import ImageLibrary from './ImageLibrary.vue'
+import { deleteChatConversationByPage } from '../../utils/chatHistory.js'
+import { deleteAgentConversation } from '../../utils/agentTools.js'
 
 const projectStore = useProjectStore()
 const gridStore = useGridStore()
@@ -66,6 +68,11 @@ async function deletePage(page) {
       type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消', closeOnClickModal: false,
     })
     if (!projectStore.removePage(page.id, projectId)) ElMessage.warning('页面未删除，每个项目至少需要保留一个页面')
+    else {
+      deleteChatConversationByPage(projectId, page.id)
+        .then(result => result?.conversation_id ? deleteAgentConversation(result.conversation_id) : null)
+        .catch(() => ElMessage.warning('页面已删除，但对话日志清理失败'))
+    }
   } catch (action) {
     if (action !== 'cancel' && action !== 'close') throw action
   }

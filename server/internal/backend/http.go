@@ -89,6 +89,7 @@ func (a *App) Router() *gin.Engine {
 	r.GET("/api/auth/avatars/:name", a.serveAvatar)
 	r.GET("/api/template-thumbnails/:name", a.templateThumbnail)
 	r.GET("/api/resources/*path", a.publicResource)
+	r.GET("/api/chat/images/:name", a.serveChatImage)
 	r.GET("/api/collections/catalog", a.imageCatalog)
 	r.GET("/api/collections/:slug/images", a.listCollectionImages)
 	r.GET("/api/collections/search", a.searchImageAssets)
@@ -118,6 +119,11 @@ func (a *App) Router() *gin.Engine {
 	auth.POST("/assets", a.upload)
 	auth.GET("/assets", a.listAssets)
 	auth.GET("/assets/:id/url", a.assetURL)
+	auth.POST("/chat/conversations/ensure", a.ensureChatConversation)
+	auth.GET("/chat/conversations/:id/messages", a.listChatMessages)
+	auth.POST("/chat/conversations/:id/messages", a.appendChatMessages)
+	auth.POST("/chat/conversations/:id/clear", a.clearChatConversation)
+	auth.DELETE("/chat/page-conversations", a.deleteChatConversationByPage)
 	return r
 }
 func (a *App) login(c *gin.Context) {

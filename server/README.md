@@ -47,7 +47,7 @@ go run ./cmd/server
 
 初始用户名由你指定，须为 3–64 位英文字母、数字、下划线或连字符，密码须为 10–72 字节。这里创建的是 **应用账号**，不是 MySQL/MinIO 账号，没有内置默认登录密码。创建后可清空这两个 BOOTSTRAP 配置。也可以直接在 web 的注册页创建账号，公开注册接口带频率限制。
 
-`-migrate` 创建三张带外键的表，并为已有用户表幂等补充头像字段：`auth_users`、`auth_sessions`、`image_assets`。不删除数据；头像字段迁移需要 ALTER 权限，未来更多结构变更需引入版本化迁移。可定期执行 `DELETE FROM auth_sessions WHERE expires_at <= UTC_TIMESTAMP(6)` 清理过期会话，过期判断无需等待清理。
+`-migrate` 创建账号、素材、模板和 AI 对话相关表，并为已有用户表幂等补充头像字段。不删除数据；头像字段迁移需要 ALTER 权限，未来更多结构变更需引入版本化迁移。可定期执行 `DELETE FROM auth_sessions WHERE expires_at <= UTC_TIMESTAMP(6)` 清理过期会话，过期判断无需等待清理。
 
 `make deps/test/build/run/check/migrate/create-user` 提供对应快捷命令。
 
@@ -65,6 +65,12 @@ go run ./cmd/server
 | POST | `/api/assets` | multipart：`file` 图片，`description` 描述 |
 | GET | `/api/assets` | 当前用户最近 100 个素材，不含临时链接 |
 | GET | `/api/assets/:id/url` | 当前用户素材的临时地址及到期时间 |
+| POST | `/api/chat/conversations/ensure` | 需登录，JSON `project_id`、`page_id`、`title`；按用户、项目、页面返回或创建对话及最近消息 |
+| GET | `/api/chat/conversations/:id/messages` | 需登录，返回当前用户该对话的最近 1000 条消息 |
+| POST | `/api/chat/conversations/:id/messages` | 需登录，按轮次追加用户与助手消息，图片以 base64 data URL 提交 |
+| POST | `/api/chat/conversations/:id/clear` | 需登录，JSON 可选 `next_id`；删除当前对话消息与图片，并为同一页面创建新对话 |
+| DELETE | `/api/chat/page-conversations?project_id=&page_id=` | 需登录，删除指定页面的对话及图片，返回被删除的 `conversation_id` 供前端清理 Agent 日志 |
+| GET | `/api/chat/images/:name` | 读取对话图片，使用数据库登记的随机名称，不依赖登录头 |
 
 登录请求示例（凭证自行填写）：
 
@@ -89,7 +95,7 @@ curl http://localhost:8080/api/auth/login \
 
 应用账号密码与数据库/MinIO 管理凭证无关，不能拿基础设施密码直接登录。无需修改表结构，已有环境继续使用原三张表即可；未初始化环境先执行 `go run ./cmd/server -migrate`。
 
-生产部署需将 `/api/auth/` 与 `/api/assets` 代理到 Go 服务，并在 `CORS_ORIGINS` 配置实际网站来源。`web/nginx.conf` 已提供示例。Python Agent 目前仍是独立服务，尚未接入 Go 的会话鉴权；不要把前端路由保护当作 Agent API 的权限校验。
+生产部署需将 `/api/auth/`、`/api/assets` 与 `/api/chat/` 代理到 Go 服务，并在 `CORS_ORIGINS` 配置实际网站来源。`web/nginx.conf` 已提供示例。Python Agent 目前仍是独立服务，尚未接入 Go 的会话鉴权；不要把前端路由保护当作 Agent API 的权限校验。
 
 
 ## 用户头像
@@ -101,6 +107,18 @@ curl http://localhost:8080/api/auth/login \
 - 登录响应和 `/api/auth/me` 包含 `avatar_url`，无头像时为空字符串。
 
 MySQL 保存的是由本服务解析到 MinIO 的持久地址，不是会过期的签名地址。头像上传成功但数据库写入失败时删除新对象；数据库提交结果不明确时保留对象，避免删除可能已生效的头像。成功替换后尝试清理旧头像，清理失败不影响当前头像。静态访问接口已被 `/api/auth/` 的 Vite/Nginx 代理覆盖。
+
+## AI 对话持久化
+
+对话按“用户 + 项目 + 页面”隔离，每个页面一段对话：
+
+- `chat_conversations`：对话归属，`(user_id, project_id, page_id)` 唯一。
+- `chat_messages`：轮次、角色、正文、模型、执行状态、步骤、通知和用量，读取时返回最近 1000 条。
+- `chat_message_images`：图片元数据，`public_name` 是随机 32 位十六进制名称，对象存放在 MinIO 的 `chat-images/{对话ID}/{消息ID}/` 下。
+
+前端切换页面时调用 `POST /api/chat/conversations/ensure` 加载该页历史；新建页面首次打开时自动创建对话；删除页面时调用 `DELETE /api/chat/page-conversations` 清理。清空对话会删除消息和 MinIO 对象，并为同一页面生成新的对话 ID。
+
+对话图片通过 `/api/chat/images/{随机名称}` 读取，名称不可猜测，桶本身不公开。上传前校验 MIME、base64、文件头和像素数，单张不超过 2MB。
 
 ## 业务素材上传与读取
 

@@ -462,3 +462,13 @@ export async function clearAgentConversation(conversationId, nextConversationId)
   if (!response.ok || data?.conversation_id !== nextConversationId) throw new Error('清空对话未完成，当前对话已保留，请稍后重试')
   return data
 }
+
+export async function deleteAgentConversation(conversationId) {
+  const response = await fetch('/api/agent/conversations/delete', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Conversation-ID': conversationId },
+    body: JSON.stringify({ conversation_id: conversationId }),
+  })
+  const data = await response.json().catch(() => null)
+  if (!response.ok || data?.conversation_id !== conversationId) throw new Error('删除对话日志失败')
+  return data
+}
