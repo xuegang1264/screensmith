@@ -356,17 +356,17 @@ tail -f agent/logs/agent.jsonl
 
 ## Web 模型切换与用量事件
 
-`GET /api/agent/models` 使用服务端配置的 Base URL/Key 查询 `/models`，返回 `default_model`、去重的 `models:[{id}]` 和 `warning`。网关不可达、拒绝访问或目录格式不兼容时返回默认模型与提示，不返回密钥、原始错误正文或其他网关配置。该只读请求不重置最近对话日志。
+`GET /api/agent/models` 使用服务端配置的 Key 并行查询默认网关和 `MODEL_ROUTES` 中不同地址的 `/models`，返回 `default_model`、去重的 `models:[{id}]` 和 `warning`。列表只包含网关实际返回的有效模型 ID，不注入配置项；部分目录失败时仍显示成功取得的模型并提示。不返回密钥、原始错误正文或其他网关配置。该只读请求不重置最近对话日志。
 
 编辑请求的可选 `model_name` 指定当前任务的模型 ID（不包含空白、最多 200 字符）；省略则使用配置默认值。选择通过请求上下文隔离，不修改全局 Settings；执行回传和澄清继续使用原任务模型。目录并不保证每个模型都支持工具调用或图片，实际能力和调用权限由网关决定。
 
 模型位于不同网关时，在 `agent/.env` 添加按模型 ID 映射的地址和协议，共用现有 `MODEL_API_KEY`：
 
 ```dotenv
-MODEL_ROUTES={"glm-5.4":{"base_url":"http://10.10.12.49:1455/glm/v1","protocol":"chat-completions"}}
+MODEL_ROUTES={"glm-5.4":{"base_url":"http://10.10.12.61:1455/glm/v1","protocol":"chat-completions"}}
 ```
 
-重启 Agent 后，Web 模型列表会包含 `glm-5.4`，即使默认网关的模型目录暂不可用也会保留该选项。选择它后，图片分析、规划、工具调用、自动回传及总结均使用 `/glm/v1/chat/completions`；其他模型继续使用原 `MODEL_BASE_URL` 和 `MODEL_PROTOCOL`。每个映射可单独设置 `protocol`，省略时按该地址自动识别，支持 `auto`、`chat-completions` 和 `responses`。地址和密钥只在后端使用，前端只发送模型 ID。
+显式模型路由优先；没有显式路由时，调用使用发现该模型的网关及协议，同名模型优先使用默认网关。各路由可设置 `protocol`，省略时按地址自动识别，支持 `auto`、`chat-completions` 和 `responses`。地址和密钥只在后端使用，前端只发送模型 ID。
 
 SSE 新增 `usage` 事件，包含 `model_call_id`、`model`、`input_tokens`、`output_tokens`、`total_tokens`、`reported`。调用开始时发出未知用量，结束时以同一调用 ID 更新；客户端须替换相同 ID 的记录，不能把开始/结束事件重复累加。Responses 使用返回的 usage，Chat Completions 流式请求添加 `stream_options.include_usage=true`；不根据字符数估算 Token。隐藏正文的规划调用仍发出独立用量事件，缺失字段使用 null，失败/停止后已返回的用量仍有效。Token 总量只代表网关返回的使用量，不计算价格、缓存折扣或供应商账单。
 

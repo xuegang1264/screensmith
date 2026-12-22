@@ -437,7 +437,7 @@ export async function runAgentTurn({ grid, messages, images = [], modelName = ''
 export async function fetchAgentModels(signal, conversationId = '') {
   const response = await fetch('/api/agent/models', { signal, ...(conversationId ? { headers: { 'X-Conversation-ID': conversationId } } : {}) })
   const data = await response.json().catch(() => null)
-  if (!response.ok || !data || !Array.isArray(data.models)) throw new Error('获取模型列表失败，可输入模型 ID 或使用默认模型')
+  if (!response.ok || !data || !Array.isArray(data.models)) throw new Error('获取模型列表失败，请重试')
   return data
 }
 

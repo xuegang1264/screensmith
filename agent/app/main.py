@@ -46,8 +46,8 @@ def create_app(settings: Settings | None = None, model=None) -> FastAPI:
         cleanup_task = None
         try:
             async with httpx.AsyncClient() as client:
-                chat_model = model or ChatModel(settings, client)
                 app.state.model_catalog = ModelCatalog(settings, client)
+                chat_model = model or ChatModel(settings, client, app.state.model_catalog)
                 app.state.graph = build_graph(chat_model, settings.max_repairs)
                 app.state.chat_graph = build_chat_graph(chat_model)
                 app.state.editor = EditorService(chat_model, AssetTools(client, settings.asset_service_base_url))

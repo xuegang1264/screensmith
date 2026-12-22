@@ -9,6 +9,7 @@ from contextvars import ContextVar
 import httpx
 
 from .config import Settings
+from .model_catalog import ModelCatalog
 from .upstream_errors import check_status
 from .observability import count, error_fields, log_event
 
@@ -72,9 +73,10 @@ def model_request_timeout(settings: Settings) -> httpx.Timeout:
 class ChatModel:
     """兼容 Chat Completions 和 Responses SSE，保留完整结果接口，同时按请求上下文推送文本增量。"""
 
-    def __init__(self, settings: Settings, client: httpx.AsyncClient):
+    def __init__(self, settings: Settings, client: httpx.AsyncClient, model_catalog: ModelCatalog | None = None):
         self.settings = settings
         self.client = client
+        self.model_endpoint = model_catalog.model_endpoint if model_catalog else settings.model_endpoint
 
     @property
     def model_name(self) -> str:
@@ -82,11 +84,11 @@ class ChatModel:
 
     @property
     def base_url(self) -> str:
-        return self.settings.model_endpoint(self.model_name)[0]
+        return self.model_endpoint(self.model_name)[0]
 
     @property
     def protocol(self) -> str:
-        return self.settings.model_endpoint(self.model_name)[1]
+        return self.model_endpoint(self.model_name)[1]
 
     async def generate(self, messages: list[dict[str, str]]) -> str:
         emit_stream("reset")

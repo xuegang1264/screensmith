@@ -16,18 +16,58 @@ from test_editor_tools import PAYLOAD, EditorModel
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('catalog_available', [True, False])
-async def test_configured_route_is_selectable_even_when_default_catalog_is_unavailable(catalog_available):
+async def test_catalog_does_not_add_configured_models(catalog_available):
     settings = Settings(_env_file=None, model_base_url='http://gateway.test/codex/v1', model_api_key='private-key',
                         model_name='default', model_routes={'glm-5.4': {'base_url': 'http://gateway.test/glm/v1'}})
     def upstream(request):
         return httpx.Response(200, json={'data': [{'id': 'discovered'}]}) if catalog_available else httpx.Response(429)
     async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
         data = await ModelCatalog(settings, client).list_models()
-    assert {'default', 'glm-5.4'} <= {entry['id'] for entry in data['models']}
-    assert ('discovered' in {entry['id'] for entry in data['models']}) == catalog_available
+    assert data['models'] == ([{'id': 'discovered'}] if catalog_available else [])
     assert bool(data['warning']) != catalog_available
     assert 'private-key' not in json.dumps(data)
     assert 'http://' not in json.dumps(data)
+
+
+@pytest.mark.asyncio
+async def test_catalog_merges_distinct_gateways_and_routes_discovered_models():
+    settings = Settings(_env_file=None, model_base_url='http://gateway.test/codex/v1', model_api_key='private-key',
+                        model_name='default', model_routes={
+                            name: {'base_url': 'http://gateway.test/glm/v1', 'protocol': 'chat-completions'}
+                            for name in ('configured-glm', 'another-configured-glm')})
+    discovery_paths = []
+    glm_available = True
+
+    def upstream(request):
+        assert request.headers['Authorization'] == 'Bearer private-key'
+        if request.method == 'GET':
+            discovery_paths.append(request.url.path)
+            if request.url.path == '/codex/v1/models':
+                return httpx.Response(200, json={'data': ['gpt-model', 'shared-model']})
+            assert request.url.path == '/glm/v1/models'
+            return httpx.Response(200, json={'data': ['glm-model', 'shared-model']}) if glm_available else httpx.Response(503)
+        assert request.url.path == '/glm/v1/chat/completions'
+        assert json.loads(request.content)['model'] == 'glm-model'
+        return httpx.Response(200, json={'choices': [{'message': {'content': 'OK'}}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        catalog = ModelCatalog(settings, client)
+        result = await catalog.list_models()
+        assert sorted(discovery_paths) == ['/codex/v1/models', '/glm/v1/models']
+        assert result['models'] == [{'id': name} for name in ('glm-model', 'gpt-model', 'shared-model')]
+        assert not result['warning']
+        assert catalog.model_endpoint('shared-model') == ('http://gateway.test/codex/v1', 'responses')
+
+        glm_available = False
+        result = await catalog.list_models()
+        assert result['models'] == [{'id': name} for name in ('gpt-model', 'shared-model')]
+        assert '部分网关' in result['warning']
+        model = ChatModel(settings, client, catalog)
+        token = selected_model.set('glm-model')
+        try:
+            assert await model.generate([{'role': 'user', 'content': 'hi'}]) == 'OK'
+        finally:
+            selected_model.reset(token)
 
 
 @pytest.mark.asyncio
@@ -105,7 +145,7 @@ async def test_selected_route_stays_active_through_browser_tool_resume():
 
 
 @pytest.mark.asyncio
-async def test_model_catalog_uses_server_credentials_and_keeps_default():
+async def test_model_catalog_uses_server_credentials_and_deduplicates_discovered_models():
     settings = Settings(_env_file=None, model_base_url='http://gateway.test/codex/v1', model_api_key='private-key', model_name='default')
     def upstream(request):
         assert request.url.path == '/codex/v1/models'
@@ -113,13 +153,13 @@ async def test_model_catalog_uses_server_credentials_and_keeps_default():
         return httpx.Response(200, json={'data': [{'id': 'b'}, {'id': 'a'}, {'id': 'b'}, {'id': 'private-key'}, {'id': []}, 'c']})
     async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
         data = await ModelCatalog(settings, client).list_models()
-    assert data == {'default_model': 'default', 'models': [{'id': name} for name in ['a', 'b', 'c', 'default']], 'warning': ''}
+    assert data == {'default_model': 'default', 'models': [{'id': name} for name in ['a', 'b', 'c']], 'warning': ''}
     assert 'private-key' not in json.dumps(data)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('failure', ['network', 'auth', 'invalid', 'redirect'])
-async def test_model_discovery_failure_keeps_working_default_without_secret(failure):
+async def test_model_discovery_failure_returns_empty_catalog_without_secret(failure):
     settings = Settings(_env_file=None, model_base_url='http://gateway.test/v1', model_api_key='private-key', model_name='default')
     def upstream(request):
         if failure == 'network':
@@ -131,7 +171,7 @@ async def test_model_discovery_failure_keeps_working_default_without_secret(fail
         return httpx.Response(200, json={})
     async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
         data = await ModelCatalog(settings, client).list_models()
-    assert data['models'] == [{'id': 'default'}]
+    assert data['models'] == []
     assert data['warning']
     assert 'private-key' not in json.dumps(data)
 

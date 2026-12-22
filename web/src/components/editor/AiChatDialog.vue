@@ -46,14 +46,17 @@ function writeStoredModel(value) {
   try { globalThis.sessionStorage?.setItem(modelStorageKey, value) } catch {}
   try { globalThis.localStorage?.setItem(modelStorageKey, value) } catch {}
 }
-const selectedModel = ref(readStoredModel())
-watch(selectedModel, value => {
+const preferredModel = ref(readStoredModel())
+watch(preferredModel, value => {
   writeStoredModel(value)
 })
 const availableModels = ref([])
-const modelOptions = computed(() => [...new Set([
-  ...availableModels.value.map(model => model.id), ...(selectedModel.value ? [selectedModel.value] : []),
-])])
+const defaultModel = ref('')
+const selectedModel = computed(() => {
+  if (availableModels.value.includes(preferredModel.value)) return preferredModel.value
+  if (availableModels.value.includes(defaultModel.value)) return defaultModel.value
+  return availableModels.value[0] || ''
+})
 const modelsLoading = ref(false)
 const modelsLoaded = ref(false)
 const modelsWarning = ref('')
@@ -154,12 +157,15 @@ async function loadModels() {
     await ensureConversationStarted()
     if (disposed) return
     const data = await fetchAgentModels(modelsController.signal, conversationId.value)
-    availableModels.value = data.models.filter(model => typeof model.id === 'string')
-    if (!selectedModel.value && !sending.value && !pendingQuestion.value) selectedModel.value = data.default_model || ''
+    availableModels.value = [...new Set(data.models.map(model => model?.id).filter(id => typeof id === 'string' && id))]
+    defaultModel.value = data.default_model || ''
     modelsWarning.value = data.warning || ''
     modelsLoaded.value = true
   } catch (cause) {
-    if (cause.name !== 'AbortError') modelsWarning.value = cause.message
+    if (cause.name !== 'AbortError') {
+      availableModels.value = []
+      modelsWarning.value = cause.message
+    }
   } finally {
     modelsLoading.value = false
   }
@@ -400,10 +406,10 @@ onBeforeUnmount(() => {
       <section class="chat-model-settings" aria-label="模型选择">
         <div class="chat-model-row">
           <label for="ai-chat-model">模型</label>
-          <select id="ai-chat-model" :value="selectedModel" :disabled="sending || clearing || !!pendingQuestion"
-            @change="selectedModel = $event.target.value">
-            <option value="">默认模型</option>
-            <option v-for="id in modelOptions" :key="id" :value="id">{{ id }}</option>
+          <select id="ai-chat-model" :value="selectedModel" :disabled="modelsLoading || !availableModels.length || sending || clearing || !!pendingQuestion"
+            @change="preferredModel = $event.target.value">
+            <option v-if="!availableModels.length" value="" disabled>{{ modelsLoading ? '加载中…' : '无可选模型' }}</option>
+            <option v-for="id in availableModels" :key="id" :value="id">{{ id }}</option>
           </select>
           <button type="button" :disabled="modelsLoading || sending || clearing || !!pendingQuestion" @click="loadModels">{{ modelsLoading ? '加载中…' : '刷新模型' }}</button>
         </div>

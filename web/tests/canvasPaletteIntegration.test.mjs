@@ -1815,6 +1815,7 @@ test('AI 对话框选择模型、累计用量、失败保留与清空形成完�
   delete globalThis.__aiEditorChatModel
   let controller, token, requestBody
   let clearFails = true
+  let catalog = { default_model: 'default-model', models: [{ id: 'default-model' }, { id: 'chosen-model' }, { id: 'glm-5.4' }] }
   const startedConversations = []
   const requestHeaders = []
   const encode = event => new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`)
@@ -1827,7 +1828,7 @@ test('AI 对话框选择模型、累计用量、失败保留与清空形成完�
       const payload = JSON.parse(options.body)
       return { ok: !clearFails, json: async () => ({ conversation_id: payload.next_conversation_id }) }
     }
-    if (path === '/api/agent/models') return { ok: true, json: async () => ({ default_model: 'default-model', models: [{ id: 'default-model' }, { id: 'chosen-model' }, { id: 'glm-5.4' }] }) }
+    if (path === '/api/agent/models') return { ok: true, json: async () => catalog }
     requestHeaders.push(options.headers)
     requestBody = JSON.parse(options.body)
     token = requestBody.context_token
@@ -1848,7 +1849,7 @@ test('AI 对话框选择模型、累计用量、失败保留与清空形成完�
     assert.equal(field('ai-chat-model').type, 'select')
     assert.equal(field('ai-chat-model').props.value, 'default-model')
     assert.deepEqual(field('ai-chat-model').children.filter(n => n.type === 'option').map(n => n.props.value),
-      ['', 'default-model', 'chosen-model', 'glm-5.4'], '当前填有默认模型时仍显示全部选项')
+      ['default-model', 'chosen-model', 'glm-5.4'], '只显示网关返回的模型')
     field('ai-chat-model').props.onChange({ target: { value: 'chosen-model' } })
     field('ai-chat-input').props['onUpdate:modelValue']('你好')
     const first = send()
@@ -1932,6 +1933,17 @@ test('AI 对话框选择模型、累计用量、失败保留与清空形成完�
     await settle()
     assert.equal(field('ai-chat-model').props.value, 'glm-5.4', '刷新目录保留当前模型')
     assert.ok(field('ai-chat-model').children.some(n => n.type === 'option' && n.props.value === 'glm-5.4'))
+    catalog = { default_model: 'default-model', models: [{ id: 'new-model' }] }
+    await walk(root).find(n => n.type === 'button' && n.text === '刷新模型').props.onClick()
+    await settle()
+    assert.equal(field('ai-chat-model').props.value, 'new-model', '旧选择不在新目录时改选可用模型')
+    assert.deepEqual(field('ai-chat-model').children.filter(n => n.type === 'option').map(n => n.props.value), ['new-model'])
+    catalog = { default_model: 'default-model', models: [], warning: '暂时无法获取模型列表' }
+    await walk(root).find(n => n.type === 'button' && n.text === '刷新模型').props.onClick()
+    await settle()
+    assert.equal(field('ai-chat-model').props.value, '')
+    assert.equal(field('ai-chat-model').props.disabled, true)
+    assert.match(text(), /暂时无法获取模型列表/)
     assert.deepEqual(errors, [])
   } finally {
     app.unmount()
